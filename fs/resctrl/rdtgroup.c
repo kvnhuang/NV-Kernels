@@ -3069,7 +3069,7 @@ static void hack_file_mode(const char *name, u16 mode)
 	struct rftype *rfts, *rft;
 	int len;
 
-	mutex_lock(&rdtgroup_mutex);
+	lockdep_assert_held(&rdtgroup_mutex);
 
 	rfts = res_common_files;
 	len = ARRAY_SIZE(res_common_files);
@@ -3078,13 +3078,12 @@ static void hack_file_mode(const char *name, u16 mode)
 		if (!strcmp(rft->name, name))
 			rft->mode = mode;
 	}
-
-	mutex_unlock(&rdtgroup_mutex);
 }
 
 static void enable_abi_playground(void)
 {
-	static_key_enable(&resctrl_abi_playground.key);
+	lockdep_assert_held(&rdtgroup_mutex);
+	static_branch_enable_cpuslocked(&resctrl_abi_playground);
 
 	/* Make the tasks file read only */
 	if (IS_ENABLED(CONFIG_CGROUP_RESCTRL))
@@ -3093,7 +3092,8 @@ static void enable_abi_playground(void)
 
 static void disable_abi_playground(void)
 {
-	static_key_disable(&resctrl_abi_playground.key);
+	lockdep_assert_held(&rdtgroup_mutex);
+	static_branch_disable_cpuslocked(&resctrl_abi_playground);
 
 	/* Make the tasks file read/write only */
 	if (IS_ENABLED(CONFIG_CGROUP_RESCTRL))
@@ -3104,14 +3104,12 @@ static int rdt_get_tree(struct fs_context *fc)
 {
 	struct rdt_fs_context *ctx = rdt_fc2context(fc);
 	unsigned long flags = RFTYPE_CTRL_BASE;
+	bool abi_playground_enabled = false;
 	struct rdt_l3_mon_domain *dom;
 	struct rdt_resource *r;
 	int ret;
 
 	DO_ONCE_SLEEPABLE(resctrl_arch_pre_mount);
-
-	if (ctx->enable_abi_playground)
-		enable_abi_playground();
 
 	cpus_read_lock();
 	mutex_lock(&rdtgroup_mutex);
@@ -3127,6 +3125,11 @@ static int rdt_get_tree(struct fs_context *fc)
 	if (atomic_read(&rdtgroup_default.waitcount) != 0) {
 		ret = -EBUSY;
 		goto out;
+	}
+
+	if (ctx->enable_abi_playground) {
+		enable_abi_playground();
+		abi_playground_enabled = true;
 	}
 
 	ret = setup_rmid_lru_list();
@@ -3224,12 +3227,12 @@ out_schemata_free:
 out_root:
 	rdtgroup_destroy_root();
 out:
+	if (ret && abi_playground_enabled)
+		disable_abi_playground();
+
 	rdt_last_cmd_clear();
 	mutex_unlock(&rdtgroup_mutex);
 	cpus_read_unlock();
-
-	if (ret && ctx->enable_abi_playground)
-		disable_abi_playground();
 
 	return ret;
 }
@@ -3574,13 +3577,12 @@ static void rdt_kill_sb(struct super_block *sb)
 		resctrl_arch_disable_alloc();
 	if (resctrl_arch_mon_capable())
 		resctrl_arch_disable_mon();
+	if (static_branch_unlikely(&resctrl_abi_playground))
+		disable_abi_playground();
 	resctrl_mounted = false;
 	kernfs_kill_sb(sb);
 	mutex_unlock(&rdtgroup_mutex);
 	cpus_read_unlock();
-
-	if (static_branch_unlikely(&resctrl_abi_playground))
-		disable_abi_playground();
 }
 
 static struct file_system_type rdt_fs_type = {
