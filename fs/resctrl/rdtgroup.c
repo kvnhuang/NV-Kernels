@@ -725,7 +725,7 @@ int rdtgroup_tasks_assigned(struct rdtgroup *r)
 	return ret;
 }
 
-static int rdtgroup_task_write_permission(struct task_struct *task,
+static int rdtgroup_task_write_permission(struct task_struct *task, pid_t pid,
 					  struct kernfs_open_file *of)
 {
 	const struct cred *tcred = get_task_cred(task);
@@ -739,7 +739,8 @@ static int rdtgroup_task_write_permission(struct task_struct *task,
 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 	    !uid_eq(cred->euid, tcred->uid) &&
 	    !uid_eq(cred->euid, tcred->suid)) {
-		rdt_last_cmd_printf("No permission to move task %d\n", task->pid);
+		rdt_last_cmd_printf("No permission to move task %d\n",
+				    pid ?: task_pid_vnr(task));
 		ret = -EPERM;
 	}
 
@@ -768,7 +769,7 @@ static int rdtgroup_move_task(pid_t pid, struct rdtgroup *rdtgrp,
 	get_task_struct(tsk);
 	rcu_read_unlock();
 
-	ret = rdtgroup_task_write_permission(tsk, of);
+	ret = rdtgroup_task_write_permission(tsk, pid, of);
 	if (!ret)
 		ret = __rdtgroup_move_task(tsk, rdtgrp);
 
