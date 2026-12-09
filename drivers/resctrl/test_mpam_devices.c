@@ -382,10 +382,120 @@ static void test_mpam_reset_msc_bitmap(struct kunit *test)
 	mutex_unlock(&fake_msc.part_sel_lock);
 }
 
+struct mbwu_counter_test {
+	struct mpam_msc msc;
+	struct mpam_class class;
+	struct mpam_component comp;
+	struct mpam_vmsc vmsc;
+	struct mpam_msc_ris ris;
+	struct msmon_mbwu_state state;
+};
+
+static bool mbwu_test_enabled(void)
+{
+	return true;
+}
+
+static void mbwu_test_cleanup_srcu(void *arg)
+{
+	cleanup_srcu_struct(arg);
+}
+
+struct mbwu_counter_case {
+	enum mpam_device_features type;
+	u16 reg;
+};
+
+static const struct mbwu_counter_case mbwu_counters[] = {
+	{ mpam_feat_msmon_mbwu_31counter, MSMON_MBWU },
+	{ mpam_feat_msmon_mbwu_44counter, MSMON_MBWU_L },
+	{ mpam_feat_msmon_mbwu_63counter, MSMON_MBWU_L },
+};
+
+KUNIT_ARRAY_PARAM(mbwu_counter, mbwu_counters, NULL);
+
+static void test_mbwu_first_read_after_assignment(struct kunit *test)
+{
+	const struct mbwu_counter_case *param = test->param_value;
+	struct mon_cfg cfg = { .partid = 3, .pmg = 5, .match_pmg = true };
+	struct mbwu_counter_test *ctx;
+	void __iomem *count;
+	void __iomem *page;
+	bool enabled;
+	u64 val;
+	int ret;
+
+	/* The real driver owns SRCU and topology on MPAM-capable systems. */
+	if (system_supports_mpam())
+		kunit_skip(test, "fixture requires inactive hardware MPAM");
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	page = (__force void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	ret = init_srcu_struct(&mpam_srcu);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = kunit_add_action_or_reset(test, mbwu_test_cleanup_srcu, &mpam_srcu);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ctx->msc.iface = MPAM_IFACE_MMIO;
+	ctx->msc.mapped_hwpage = page;
+	ctx->msc.mapped_hwpage_sz = SZ_4K;
+	cpumask_copy(&ctx->msc.accessibility, cpu_possible_mask);
+	raw_spin_lock_init(&ctx->msc._mon_sel_lock);
+	mpam_set_feature(mpam_feat_msmon_mbwu, &ctx->class.props);
+	mpam_set_feature(param->type, &ctx->class.props);
+	ctx->class.props.num_mbwu_mon = 1;
+	ctx->comp.class = &ctx->class;
+	INIT_LIST_HEAD(&ctx->comp.vmsc);
+	ctx->vmsc.msc = &ctx->msc;
+	ctx->vmsc.comp = &ctx->comp;
+	ctx->vmsc.props = ctx->class.props;
+	INIT_LIST_HEAD(&ctx->vmsc.ris);
+	list_add_tail(&ctx->vmsc.comp_list, &ctx->comp.vmsc);
+	ctx->ris.vmsc = &ctx->vmsc;
+	ctx->ris.props = ctx->class.props;
+	ctx->ris.props.num_mbwu_mon = 1;
+	ctx->ris.mbwu_state = &ctx->state;
+	list_add_tail(&ctx->ris.vmsc_list, &ctx->vmsc.ris);
+	kunit_activate_static_stub(test, mpam_is_enabled, mbwu_test_enabled);
+
+	count = page + param->reg;
+	writel_relaxed(41, count);
+	if (param->reg == MSMON_MBWU_L)
+		writel_relaxed(1, count + sizeof(u32));
+	ctx->state.correction = 8192;
+	cpus_read_lock();
+	mpam_msmon_assign_mbwu(&ctx->comp, &cfg);
+	cpus_read_unlock();
+	KUNIT_EXPECT_EQ(test, readl_relaxed(count), 0);
+	if (param->reg == MSMON_MBWU_L)
+		KUNIT_EXPECT_EQ(test, readl_relaxed(count + sizeof(u32)), 0);
+	KUNIT_EXPECT_EQ(test, ctx->state.correction, 0);
+	KUNIT_EXPECT_FALSE(test, ctx->state.reset_on_next_read);
+
+	/* The sole stub must not redirect inside a raw-lock/IRQ-disabled path. */
+	{
+		guard(mon_sel)(&ctx->msc);
+		enabled = mpam_is_enabled();
+	}
+	KUNIT_EXPECT_FALSE(test, enabled);
+
+	/* Count traffic after assignment, without an intervening priming read. */
+	writel_relaxed(4660, count);
+	for (int i = 0; i < 2; i++) {
+		ret = mpam_msmon_read(&ctx->comp, &cfg, mpam_feat_msmon_mbwu, &val);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, val, 4660);
+		KUNIT_EXPECT_EQ(test, readl_relaxed(count), 4660);
+	}
+}
+
 static struct kunit_case mpam_devices_test_cases[] = {
 	KUNIT_CASE(test_mpam_reset_msc_bitmap),
 	KUNIT_CASE(test_mpam_enable_merge_features),
 	KUNIT_CASE(test__props_mismatch),
+	KUNIT_CASE_PARAM(test_mbwu_first_read_after_assignment, mbwu_counter_gen_params),
 	{}
 };
 

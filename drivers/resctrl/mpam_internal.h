@@ -14,11 +14,15 @@
 #include <linux/llist.h>
 #include <linux/mailbox_client.h>
 #include <linux/mutex.h>
+#include <linux/preempt.h>
 #include <linux/resctrl.h>
 #include <linux/spinlock.h>
 #include <linux/srcu.h>
 #include <linux/types.h>
 
+#include <kunit/static_stub.h>
+
+#include <asm/cpufeature.h>
 #include <asm/mpam.h>
 
 #define MPAM_MSC_MAX_NUM_RIS	16
@@ -41,6 +45,11 @@ struct platform_device;
 
 static inline bool mpam_is_enabled(void)
 {
+	/* An IRQ can inherit the interrupted task's KUnit context. */
+	if (IS_ENABLED(CONFIG_MPAM_KUNIT_TEST) && !system_supports_mpam() &&
+	    in_task() && !irqs_disabled() && preempt_count() == 0)
+		KUNIT_STATIC_STUB_REDIRECT(mpam_is_enabled);
+
 	return static_branch_likely(&mpam_enabled);
 }
 
