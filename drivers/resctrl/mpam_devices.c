@@ -1739,37 +1739,6 @@ int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 	return err;
 }
 
-void mpam_msmon_reset_mbwu(struct mpam_component *comp, struct mon_cfg *ctx)
-{
-	struct mpam_msc *msc;
-	struct mpam_vmsc *vmsc;
-	struct mpam_msc_ris *ris;
-
-	if (!mpam_is_enabled())
-		return;
-
-	guard(srcu)(&mpam_srcu);
-	list_for_each_entry_srcu(vmsc, &comp->vmsc, comp_list,
-				 srcu_read_lock_held(&mpam_srcu)) {
-		if (!mpam_has_feature(mpam_feat_msmon_mbwu, &vmsc->props))
-			continue;
-
-		msc = vmsc->msc;
-		list_for_each_entry_srcu(ris, &vmsc->ris, vmsc_list,
-					 srcu_read_lock_held(&mpam_srcu)) {
-			if (!mpam_has_feature(mpam_feat_msmon_mbwu, &ris->props))
-				continue;
-
-			if (WARN_ON_ONCE(!mpam_mon_sel_lock(msc)))
-				continue;
-
-			ris->mbwu_state[ctx->mon].correction = 0;
-			ris->mbwu_state[ctx->mon].reset_on_next_read = true;
-			mpam_mon_sel_unlock(msc);
-		}
-	}
-}
-
 static int mpam_reset_msc_bitmap(struct mpam_msc *msc, u16 reg, u16 wd)
 {
 	u32 num_words, msb;
@@ -2189,6 +2158,90 @@ static int mpam_touch_msc(struct mpam_msc *msc, int (*fn)(void *a), void *arg)
 	WARN_ON_ONCE(!srcu_read_lock_held((&mpam_srcu)));
 
 	return smp_call_on_cpu(mpam_get_msc_preferred_cpu(msc), fn, arg, true);
+}
+
+static int __ris_msmon_prepare(void *arg)
+{
+	struct mon_read *m = arg;
+	struct mpam_msc_ris *ris = m->ris;
+	struct mpam_msc *msc = ris->vmsc->msc;
+	struct mon_cfg *ctx = m->ctx;
+	u32 mon_sel, ctl_val, flt_val, cur_ctl, cur_flt;
+	int ret;
+
+	ACQUIRE(mon_sel_lock, guard)(msc);
+	if (ACQUIRE_ERR(mon_sel_lock, &guard))
+		return -EIO;
+
+	mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, ctx->mon) |
+		  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
+	ret = mpam_write_monsel_reg(msc, CFG_MON_SEL, mon_sel);
+	if (ret)
+		return ret;
+
+	gen_msmon_ctl_flt_vals(m, &ctl_val, &flt_val);
+	ret = write_msmon_ctl_flt_vals(m, ctl_val, flt_val);
+	if (ret)
+		return ret;
+
+	/* Complete the register writes before the assignment returns. */
+	ret = read_msmon_ctl_flt_vals(m, &cur_ctl, &cur_flt);
+	if (ret)
+		return ret;
+
+	clean_msmon_ctl_val(&cur_ctl);
+	if (cur_ctl != (ctl_val | MSMON_CFG_x_CTL_EN) || cur_flt != flt_val)
+		return -EIO;
+
+	ris->mbwu_state[ctx->mon].reset_on_next_read = false;
+	return 0;
+}
+
+void mpam_msmon_assign_mbwu(struct mpam_component *comp, struct mon_cfg *ctx)
+{
+	struct mon_read arg = { .ctx = ctx };
+	struct mpam_vmsc *vmsc;
+
+	might_sleep();
+
+	if (!mpam_is_enabled())
+		return;
+
+	arg.type = mpam_msmon_choose_counter(comp->class);
+
+	guard(srcu)(&mpam_srcu);
+	list_for_each_entry_srcu(vmsc, &comp->vmsc, comp_list,
+				 srcu_read_lock_held(&mpam_srcu)) {
+		struct mpam_msc *msc = vmsc->msc;
+		struct mpam_msc_ris *ris;
+
+		if (!mpam_has_feature(mpam_feat_msmon_mbwu, &vmsc->props))
+			continue;
+
+		list_for_each_entry_srcu(ris, &vmsc->ris, vmsc_list,
+					 srcu_read_lock_held(&mpam_srcu)) {
+			if (!mpam_has_feature(mpam_feat_msmon_mbwu, &ris->props))
+				continue;
+
+			/* Leave a reset pending if setup cannot reach this RIS. */
+			{
+				ACQUIRE(mon_sel_lock, guard)(msc);
+				if (ACQUIRE_ERR(mon_sel_lock, &guard))
+					continue;
+
+				ris->mbwu_state[ctx->mon].correction = 0;
+				ris->mbwu_state[ctx->mon].reset_on_next_read = true;
+			}
+
+			/* MMIO work requires an online CPU that can access the MSC. */
+			if (msc->iface == MPAM_IFACE_MMIO &&
+			    !cpumask_intersects(&msc->accessibility, cpu_online_mask))
+				continue;
+
+			arg.ris = ris;
+			mpam_touch_msc(msc, __ris_msmon_prepare, &arg);
+		}
+	}
 }
 
 struct mpam_write_config_arg {

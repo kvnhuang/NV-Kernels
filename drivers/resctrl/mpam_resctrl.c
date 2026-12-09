@@ -670,60 +670,14 @@ int resctrl_arch_cntr_read(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 				 USE_PRE_ALLOCATED, closid, rmid, val);
 }
 
-static void __reset_mon(struct mpam_resctrl_mon *mon, struct mpam_component *mon_comp,
-			int mon_idx,
-			enum resctrl_conf_type cdp_type, u32 closid, u32 rmid)
-{
-	struct mon_cfg cfg = { };
-
-	if (!mpam_is_enabled())
-		return;
-
-	/* Shift closid to account for CDP */
-	closid = resctrl_get_config_index(closid, cdp_type);
-
-	if (mon_idx == USE_PRE_ALLOCATED) {
-		int mbwu_idx = resctrl_arch_rmid_idx_encode(closid, rmid);
-
-		mon_idx = mon->mbwu_idx_to_mon[mbwu_idx];
-	}
-
-	if (mon_idx == -1)
-		return;
-	cfg.mon = mon_idx;
-	mpam_msmon_reset_mbwu(mon_comp, &cfg);
-}
-
-static void reset_mon_cdp_safe(struct mpam_resctrl_mon *mon, struct mpam_component *mon_comp,
-			       int mon_idx, u32 closid, u32 rmid)
-{
-	if (cdp_enabled) {
-		__reset_mon(mon, mon_comp, mon_idx, CDP_CODE, closid, rmid);
-		__reset_mon(mon, mon_comp, mon_idx, CDP_DATA, closid, rmid);
-	} else {
-		__reset_mon(mon, mon_comp, mon_idx, CDP_NONE, closid, rmid);
-	}
-}
-
-/* Reset an assigned counter */
 void resctrl_arch_reset_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 			     u32 closid, u32 rmid, int cntr_id,
 			     enum resctrl_event_id eventid)
 {
-	struct mpam_resctrl_mon *mon = &mpam_resctrl_counters[eventid];
-	struct mpam_resctrl_dom *l3_dom;
-	struct mpam_component *mon_comp;
-
-	if (!mpam_is_enabled())
-		return;
-
-	if (eventid == QOS_L3_OCCUP_EVENT_ID || !mon->class)
-		return;
-
-	l3_dom = container_of(d, struct mpam_resctrl_dom, resctrl_mon_dom);
-	mon_comp = l3_dom->mon_comp[eventid];
-
-	reset_mon_cdp_safe(mon, mon_comp, USE_PRE_ALLOCATED, closid, rmid);
+	/*
+	 * Counter setup is done at assignment. Resetting here would discard
+	 * traffic counted since assignment.
+	 */
 }
 
 /*
@@ -1296,20 +1250,30 @@ static void mpam_resctrl_pick_counters(void)
 	}
 }
 
-static void __config_cntr(struct mpam_resctrl_mon *mon, u32 cntr_id,
+static void __config_cntr(struct mpam_resctrl_mon *mon,
+			  struct mpam_component *comp, u32 cntr_id,
 			  enum resctrl_conf_type cdp_type, u32 closid, u32 rmid,
 			  bool assign)
 {
-	/* Same CDP index remap as closid; maps cntr_id to assigned_counters[]. */
-	u32 mbwu_idx, mon_idx = resctrl_get_config_index(cntr_id, cdp_type);
+	struct mon_cfg cfg;
+	u32 mbwu_idx;
 
 	closid = resctrl_get_config_index(closid, cdp_type);
 	mbwu_idx = resctrl_arch_rmid_idx_encode(closid, rmid);
 
-	if (assign)
-		mon->mbwu_idx_to_mon[mbwu_idx] = mon->assigned_counters[mon_idx];
-	else
+	if (!assign) {
 		mon->mbwu_idx_to_mon[mbwu_idx] = -1;
+		return;
+	}
+
+	cfg = (struct mon_cfg) {
+		.mon = mon->assigned_counters[resctrl_get_config_index(cntr_id, cdp_type)],
+		.match_pmg = true,
+		.partid = closid,
+		.pmg = rmid,
+	};
+	mon->mbwu_idx_to_mon[mbwu_idx] = cfg.mon;
+	mpam_msmon_assign_mbwu(comp, &cfg);
 }
 
 void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
@@ -1317,6 +1281,8 @@ void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *
 			      u32 cntr_id, bool assign)
 {
 	struct mpam_resctrl_mon *mon = &mpam_resctrl_counters[evtid];
+	struct mpam_resctrl_dom *l3_dom;
+	struct mpam_component *comp;
 
 	if (evtid != QOS_L3_MBM_TOTAL_EVENT_ID) {
 		pr_debug("unexpected event id\n");
@@ -1328,14 +1294,15 @@ void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *
 		return;
 	}
 
-	if (cdp_enabled) {
-		__config_cntr(mon, cntr_id, CDP_CODE, closid, rmid, assign);
-		__config_cntr(mon, cntr_id, CDP_DATA, closid, rmid, assign);
-	} else {
-		__config_cntr(mon, cntr_id, CDP_NONE, closid, rmid, assign);
-	}
+	l3_dom = container_of(d, struct mpam_resctrl_dom, resctrl_mon_dom);
+	comp = l3_dom->mon_comp[evtid];
 
-	resctrl_arch_reset_cntr(r, d, closid, rmid, cntr_id, QOS_L3_MBM_TOTAL_EVENT_ID);
+	if (cdp_enabled) {
+		__config_cntr(mon, comp, cntr_id, CDP_CODE, closid, rmid, assign);
+		__config_cntr(mon, comp, cntr_id, CDP_DATA, closid, rmid, assign);
+	} else {
+		__config_cntr(mon, comp, cntr_id, CDP_NONE, closid, rmid, assign);
+	}
 }
 
 bool resctrl_arch_mbm_cntr_assign_enabled(struct rdt_resource *r)
