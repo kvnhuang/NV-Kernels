@@ -3706,7 +3706,7 @@ static int mpam_cmdline_partid_max_set(const char *arg,
 		mpam_cmdline_partid_max_overridden = true;
 	spin_unlock(&partid_max_lock);
 
-	return 0;
+	return ret;
 }
 static int mpam_cmdline_partid_max_get(char *buffer,
 				       const struct kernel_param *kp)
