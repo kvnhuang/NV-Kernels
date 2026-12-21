@@ -3756,7 +3756,7 @@ static int mpam_force_unknown_msc_set(const char *_str,
 		err = kstrtou32(tok, 10, &val);
 		if (err) {
 			pr_err("Failed to parse commandline: %d\n", err);
-			break;
+			return err;
 		}
 		mpam_force_unknown_msc_add(val, GFP_KERNEL);
 	} while (iter);
