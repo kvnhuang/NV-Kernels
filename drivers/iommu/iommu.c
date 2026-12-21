@@ -1169,6 +1169,60 @@ struct kset *iommu_get_group_kset(void)
 	return kset_get(iommu_group_kset);
 }
 
+static struct kobject *iommu_group_next_kobj(struct kobject *prev)
+{
+	struct kset *kset = iommu_group_kset;
+	struct kobject *entry = prev, *next = NULL;
+
+	spin_lock(&kset->list_lock);
+	/* A failed sysfs add can unlink the previous group. */
+	if (entry && list_empty(&entry->entry))
+		entry = NULL;
+	entry = list_prepare_entry(entry, &kset->list, entry);
+	list_for_each_entry_continue(entry, &kset->list, entry) {
+		next = kobject_get_unless_zero(entry);
+		if (next)
+			break;
+	}
+	spin_unlock(&kset->list_lock);
+	kobject_put(prev);
+
+	return next;
+}
+
+/**
+ * iommu_group_has_match - Look for a group that matches a predicate
+ * @match: Predicate that can sleep
+ * @data: Data for the predicate
+ *
+ * The predicate borrows the group for the duration of the call. It may
+ * query the group's devices under the group mutex, for example through
+ * iommu_group_get_qos_params(). It must not retain the group or use the
+ * group's public reference helpers. Only the group kobject is pinned,
+ * since devices_kobj may be entering or leaving sysfs.
+ *
+ * Context: Process context.
+ *
+ * Return: true if a group matches, false otherwise.
+ */
+bool iommu_group_has_match(bool (*match)(struct iommu_group *group, void *data),
+			   void *data)
+{
+	struct kobject *entry = NULL;
+
+	if (!iommu_group_kset)
+		return false;
+
+	while ((entry = iommu_group_next_kobj(entry))) {
+		if (match(to_iommu_group(entry), data)) {
+			kobject_put(entry);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /**
  * iommu_group_get_iommudata - retrieve iommu_data registered for a group
  * @group: the group
@@ -4369,6 +4423,11 @@ int iommu_group_get_qos_params(struct iommu_group *group,
 
 	mutex_lock(&group->mutex);
 	for_each_group_device(group, device) {
+		/* VFIO-only groups can contain devices with no IOMMU driver. */
+		if (!dev_has_iommu(device->dev)) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
 		ops = dev_iommu_ops(device->dev);
 		if (!ops->get_group_qos_params) {
 			ret = -EOPNOTSUPP;

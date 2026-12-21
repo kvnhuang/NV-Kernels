@@ -1003,6 +1003,8 @@ extern void iommu_group_put(struct iommu_group *group);
 
 extern int iommu_group_id(struct iommu_group *group);
 struct kset *iommu_get_group_kset(void);
+bool iommu_group_has_match(bool (*match)(struct iommu_group *group, void *data),
+			   void *data);
 extern struct iommu_domain *iommu_group_default_domain(struct iommu_group *);
 
 int iommu_set_pgtable_quirks(struct iommu_domain *domain,
@@ -1432,6 +1434,13 @@ static inline void iommu_group_put(struct iommu_group *group)
 static inline int iommu_group_id(struct iommu_group *group)
 {
 	return -ENODEV;
+}
+
+static inline bool
+iommu_group_has_match(bool (*match)(struct iommu_group *group, void *data),
+		      void *data)
+{
+	return false;
 }
 
 static inline struct kset *iommu_get_group_kset(void)

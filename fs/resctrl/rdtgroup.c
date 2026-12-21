@@ -900,6 +900,11 @@ static bool iommu_matches_rdtgroup(struct iommu_group *group, struct rdtgroup *r
 						    r->mon.rmid);
 }
 
+static bool iommu_group_matches_mon(struct iommu_group *group, void *data)
+{
+	return iommu_matches_rdtgroup(group, data);
+}
+
 static void show_rdt_iommu(struct rdtgroup *r, struct seq_file *s)
 {
 	struct kset *iommu_groups;
@@ -4779,6 +4784,15 @@ static int rdtgroup_rename(struct kernfs_node *kn,
 	if (!cpumask_empty(&rdtgrp->cpu_mask) &&
 	    rdtgrp->mon.parent != new_prdtgrp) {
 		rdt_last_cmd_puts("Cannot move a MON group that monitors CPUs\n");
+		ret = -EPERM;
+		goto out;
+	}
+
+	/* Existing assignments can outlive playground visibility. */
+	if (IS_ENABLED(CONFIG_RESCTRL_IOMMU) &&
+	    rdtgrp->mon.parent != new_prdtgrp &&
+	    iommu_group_has_match(iommu_group_matches_mon, rdtgrp)) {
+		rdt_last_cmd_puts("Cannot move a MON group with IOMMU groups\n");
 		ret = -EPERM;
 		goto out;
 	}
