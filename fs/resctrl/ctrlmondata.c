@@ -47,7 +47,7 @@ static bool bw_validate(char *buf, u32 *data, struct resctrl_schema *s)
 
 	ret = kstrtou32(buf, 10, &bw);
 	if (ret) {
-		rdt_last_cmd_printf("Invalid MB value %s\n", buf);
+		rdt_last_cmd_printf("Invalid %s value %s\n", s->name, buf);
 		return false;
 	}
 
@@ -58,8 +58,8 @@ static bool bw_validate(char *buf, u32 *data, struct resctrl_schema *s)
 	}
 
 	if (bw < s->membw.min_bw || bw > s->membw.max_bw) {
-		rdt_last_cmd_printf("MB value %u out of range [%d,%d]\n",
-				    bw, s->membw.min_bw, s->membw.max_bw);
+		rdt_last_cmd_printf("%s value %u out of range [%d,%d]\n",
+				    s->name, bw, s->membw.min_bw, s->membw.max_bw);
 		return false;
 	}
 
